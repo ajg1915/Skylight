@@ -54,7 +54,7 @@ import com.skylight.editor.EditorState
 import com.skylight.editor.Look
 import com.skylight.editor.OverlayKind
 
-enum class Sheet { None, Adjust, Looks, Overlays, ColorFg, ColorBg }
+enum class Sheet { None, Adjust, AdjustProps, Style, Filters, Looks, Overlays, ColorFg, ColorBg }
 
 @Composable
 fun SheetContainer(content: @Composable ColumnScope.() -> Unit) {

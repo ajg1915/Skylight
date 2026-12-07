@@ -34,7 +34,7 @@ import kotlin.math.roundToInt
 enum class ToolGroup(val label: String) {
     Move("Move"), Marquee("Select"), Lasso("Lasso"), Wand("Wand"), Crop("Crop"), Eyedropper("Picker"),
     Heal("Heal"), Brush("Brush"), Clone("Clone"), Eraser("Eraser"), Bucket("Fill"), Gradient("Gradient"),
-    Blur("Blur"), Dodge("Dodge"), Text("Text"), Shape("Shape"),
+    Blur("Blur"), Dodge("Dodge"), Pen("Pen"), Text("Text"), Shape("Shape"),
 }
 
 enum class Tool(val label: String, val short: String, val group: ToolGroup) {
@@ -59,6 +59,7 @@ enum class Tool(val label: String, val short: String, val group: ToolGroup) {
     Dodge("Dodge", "Dodge", ToolGroup.Dodge),
     Burn("Burn", "Burn", ToolGroup.Dodge),
     Sponge("Sponge", "Sponge", ToolGroup.Dodge),
+    Pen("Pen", "Pen", ToolGroup.Pen),
     Text("Type", "Text", ToolGroup.Text),
     Shape("Shape", "Shape", ToolGroup.Shape);
 
@@ -151,7 +152,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
     val hasSelection: Boolean get() = selectionMask != null
 
     // ============ Live previews ============
-    enum class StrokeKind { Paint, Erase, Shader, Heal, Spot, Replace }
+    enum class StrokeKind { Paint, Erase, Shader, Heal, Spot, Replace, Mask }
 
     var strokeBitmap: Bitmap? = null
         private set
@@ -269,71 +270,165 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
     // Layers
     // ---------------------------------------------------------------
 
+    private fun tinyBitmap() = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+
+    /** Rebuilds the flat list: each group's children sit right below the group. */
+    private fun rebuild(top: List<Layer>, kids: Map<Long, List<Layer>>): List<Layer> =
+        top.flatMap { if (it.isGroup) (kids[it.id] ?: emptyList()) + it else listOf(it) }
+
+    private fun kidsMap(): Map<Long, List<Layer>> =
+        layers.filter { it.isGroup }.associate { g -> g.id to layers.filter { it.parent == g.id } }
+
     private fun insertAboveActive(layer: Layer, label: String) {
-        val idx = layers.indexOfFirst { it.id == activeLayerId }.let { if (it < 0) layers.size else it + 1 }
-        commit(layers.toMutableList().apply { add(idx, layer) }, label)
-        activeLayerId = layer.id
+        val active = activeLayer
+        val placed: Layer
+        val idx: Int
+        if (active == null) {
+            placed = layer.copy(parent = null); idx = layers.size
+        } else if (active.isGroup && !layer.isGroup) {
+            placed = layer.copy(parent = active.id)
+            idx = layers.indexOf(active) // top of the group's children
+        } else {
+            placed = layer.copy(parent = if (layer.isGroup) null else active.parent)
+            idx = if (active.isGroup || active.parent == null || !layer.isGroup) layers.indexOf(active) + 1
+            else layers.indexOfFirst { it.id == active.parent } + 1
+        }
+        commit(layers.toMutableList().apply { add(idx.coerceIn(0, size), placed) }, label)
+        activeLayerId = placed.id
     }
 
-    fun addLayer(name: String = "Layer ${layers.size + 1}") {
+    fun addLayer(name: String = "Layer ${layers.count { it.adjust == null && !it.isGroup } + 1}") {
         insertAboveActive(Layer(nextId++, name, blankBitmap()), "New Layer")
     }
 
     fun deleteLayer(id: Long) {
-        if (layers.size <= 1) return
-        val idx = layers.indexOfFirst { it.id == id }
-        if (idx < 0) return
-        val list = layers.toMutableList().apply { removeAt(idx) }
-        commit(list, "Delete Layer")
-        if (activeLayerId == id) activeLayerId = list[(idx - 1).coerceAtLeast(0)].id
+        val l = layers.firstOrNull { it.id == id } ?: return
+        val remove = if (l.isGroup) layers.filter { it.parent == id }.map { it.id } + id else listOf(id)
+        val list = layers.filter { it.id !in remove }
+        if (list.none { !it.isGroup && it.adjust == null }) { message = "Can't delete the last layer"; return }
+        val idx = layers.indexOf(l)
+        commit(list, if (l.isGroup) "Delete Group" else "Delete Layer")
+        if (activeLayerId in remove) activeLayerId = list.getOrNull((idx - remove.size).coerceIn(0, list.size - 1))?.id ?: list.last().id
     }
 
     fun duplicateLayer(id: Long) {
-        val idx = layers.indexOfFirst { it.id == id }
-        if (idx < 0) return
-        val src = layers[idx]
-        val copy = src.copy(id = nextId++, name = "${src.name} copy", bitmap = src.bitmap.copy(Bitmap.Config.ARGB_8888, true))
-        commit(layers.toMutableList().apply { add(idx + 1, copy) }, "Duplicate Layer")
-        activeLayerId = copy.id
+        val src = layers.firstOrNull { it.id == id } ?: return
+        if (src.isGroup) {
+            val gid = nextId++
+            val kids = layers.filter { it.parent == id }.map { k ->
+                k.copy(id = nextId++, parent = gid, bitmap = k.bitmap.copy(Bitmap.Config.ARGB_8888, true))
+            }
+            val group = src.copy(id = gid, name = "${src.name} copy")
+            val idx = layers.indexOf(src) + 1
+            commit(layers.toMutableList().apply { addAll(idx, kids + group) }, "Duplicate Group")
+            activeLayerId = gid
+        } else {
+            val idx = layers.indexOf(src)
+            val copy = src.copy(id = nextId++, name = "${src.name} copy", bitmap = src.bitmap.copy(Bitmap.Config.ARGB_8888, true))
+            commit(layers.toMutableList().apply { add(idx + 1, copy) }, "Duplicate Layer")
+            activeLayerId = copy.id
+        }
     }
 
+    /**
+     * Moves a layer up or down among its neighbours. Layers step into a group
+     * they pass over, and step out of a group at its top or bottom.
+     */
     fun moveLayer(id: Long, up: Boolean) {
-        val idx = layers.indexOfFirst { it.id == id }
-        val target = if (up) idx + 1 else idx - 1
-        if (idx < 0 || target !in layers.indices) return
-        val list = layers.toMutableList()
-        val tmp = list[idx]; list[idx] = list[target]; list[target] = tmp
-        commit(list, "Reorder Layers")
+        val l = layers.firstOrNull { it.id == id } ?: return
+        val top = topLevel().toMutableList()
+        val kids = kidsMap().mapValues { it.value.toMutableList() }.toMutableMap()
+        val parent = l.parent
+        if (parent != null) {
+            val sib = kids[parent] ?: return
+            val i = sib.indexOfFirst { it.id == id }
+            val j = if (up) i + 1 else i - 1
+            if (j in sib.indices) {
+                val t = sib[i]; sib[i] = sib[j]; sib[j] = t
+            } else {
+                // Step out of the group, just above or below it.
+                sib.removeAt(i)
+                val gi = top.indexOfFirst { it.id == parent }
+                top.add(if (up) gi + 1 else gi, l.copy(parent = null))
+            }
+        } else {
+            val i = top.indexOfFirst { it.id == id }
+            val j = if (up) i + 1 else i - 1
+            if (j !in top.indices) return
+            val neighbour = top[j]
+            if (neighbour.isGroup && !l.isGroup) {
+                // Step into the group.
+                top.removeAt(i)
+                val sib = kids.getOrPut(neighbour.id) { mutableListOf() }
+                if (up) sib.add(0, l.copy(parent = neighbour.id)) else sib.add(l.copy(parent = neighbour.id))
+            } else {
+                val t = top[i]; top[i] = top[j]; top[j] = t
+            }
+        }
+        commit(rebuild(top, kids), "Reorder Layers")
     }
 
     fun toggleVisible(id: Long) = replaceLayer(id, "Show/Hide Layer") { it.copy(visible = !it.visible) }
-    fun toggleLocked(id: Long) = replaceLayer(id, "Lock Layer") { it.copy(locked = !it.locked) }
+    fun toggleLocked(id: Long) = replaceLayer(id, "Lock All") { it.copy(locked = !it.locked) }
+    fun toggleLockPixels(id: Long) = replaceLayer(id, "Lock Pixels") { it.copy(lockPixels = !it.lockPixels) }
+    fun toggleLockPosition(id: Long) = replaceLayer(id, "Lock Position") { it.copy(lockPosition = !it.lockPosition) }
+    fun toggleLockTransparent(id: Long) = replaceLayer(id, "Lock Transparency") { it.copy(lockTransparent = !it.lockTransparent) }
     fun setBlend(id: Long, blend: Blend) = replaceLayer(id, "Blend: ${blend.label}") { it.copy(blend = blend) }
     fun rename(id: Long, name: String) = replaceLayer(id, "Rename Layer") { it.copy(name = name.ifBlank { it.name }) }
 
-    fun setOpacityLive(id: Long, value: Float) {
-        layers = layers.map { if (it.id == id) it.copy(opacity = value) else it }
+    // ----- Live edits (sliders): many changes, one history step -----
+
+    private var liveBase: List<Layer>? = null
+
+    fun liveUpdate(id: Long, change: (Layer) -> Layer) {
+        if (liveBase == null) liveBase = layers
+        layers = layers.map { if (it.id == id) change(it) else it }
         poke()
     }
 
-    fun commitOpacity(id: Long, before: Float) {
-        undoStack.addLast(Snap(layers.map { if (it.id == id) it.copy(opacity = before) else it }, width, height, currentLabel))
+    fun liveCommit(label: String) {
+        val base = liveBase ?: return
+        liveBase = null
+        if (base == layers) return
+        undoStack.addLast(Snap(base, width, height, currentLabel))
         while (undoStack.size > MAX_UNDO) undoStack.removeFirst()
         redoStack.clear()
-        currentLabel = "Layer Opacity"
+        currentLabel = label
         afterHistoryChange()
     }
+
+    fun setOpacityLive(id: Long, value: Float) = liveUpdate(id) { it.copy(opacity = value) }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun commitOpacity(id: Long, before: Float) = liveCommit("Layer Opacity")
+
+    fun setFillLive(id: Long, value: Float) = liveUpdate(id) { it.copy(fill = value) }
 
     fun mergeDown(id: Long) {
         val idx = layers.indexOfFirst { it.id == id }
         if (idx <= 0) return
         val top = layers[idx]
         val below = layers[idx - 1]
-        val out = below.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-        if (top.visible) Canvas(out).drawBitmap(top.bitmap, 0f, 0f, layerPaint(top))
-        val merged = below.copy(bitmap = out, text = null)
-        val list = layers.toMutableList().apply { removeAt(idx); set(idx - 1, merged) }
-        commit(list, "Merge Down")
+        if (top.isGroup || below.isGroup || below.adjust != null || top.parent != below.parent) {
+            message = "Merge Down needs a pixel layer right below"
+            return
+        }
+        if (top.adjust != null) {
+            // Bake the adjustment into the layer below.
+            val base = blankBitmap()
+            drawNode(Canvas(base), below.copy(opacity = 1f, blend = Blend.Normal), false, true)
+            val out = top.adjust.apply(base)
+            val merged = below.copy(bitmap = out, text = null, mask = null, style = null, fill = 1f)
+            commit(layers.toMutableList().apply { removeAt(idx); set(idx - 1, merged) }, "Merge Down")
+            activeLayerId = merged.id
+            return
+        }
+        val out = blankBitmap()
+        val c = Canvas(out)
+        drawNode(c, below.copy(opacity = 1f, blend = Blend.Normal), false, true)
+        if (top.visible) drawNode(c, top, false, true)
+        val merged = below.copy(bitmap = out, text = null, mask = null, style = null, fill = 1f, opacity = below.opacity, blend = below.blend)
+        commit(layers.toMutableList().apply { removeAt(idx); set(idx - 1, merged) }, "Merge Down")
         activeLayerId = merged.id
     }
 
@@ -342,6 +437,89 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         commit(listOf(layer), "Flatten Image")
         activeLayerId = layer.id
     }
+
+    // ----- Groups -----
+
+    /** Puts the active layer into a new group (Ctrl+G). */
+    fun groupActive() {
+        val l = activeLayer ?: return
+        if (l.isGroup || l.parent != null) { message = "Groups can't go inside other groups yet"; return }
+        val gid = nextId++
+        val group = Layer(gid, "Group ${layers.count { it.isGroup } + 1}", tinyBitmap(), isGroup = true)
+        val idx = layers.indexOf(l)
+        val list = layers.toMutableList()
+        list[idx] = l.copy(parent = gid)
+        list.add(idx + 1, group)
+        commit(list, "Group Layers")
+        activeLayerId = gid
+    }
+
+    fun ungroup(id: Long) {
+        val g = layers.firstOrNull { it.id == id && it.isGroup } ?: return
+        val list = layers.filter { it.id != g.id }.map { if (it.parent == g.id) it.copy(parent = null) else it }
+        commit(list, "Ungroup")
+        activeLayerId = list.lastOrNull { it.parent == null }?.id ?: list.last().id
+    }
+
+    fun toggleCollapse(id: Long) {
+        layers = layers.map { if (it.id == id) it.copy(collapsed = !it.collapsed) else it }
+    }
+
+    // ----- Adjustment layers -----
+
+    fun addAdjustment(kind: AdjKind): Long {
+        val l = Layer(nextId++, kind.label, tinyBitmap(), adjust = AdjSpec(kind))
+        insertAboveActive(l, "New ${kind.label} Layer")
+        return l.id
+    }
+
+    fun updateAdjustLive(id: Long, spec: AdjSpec) = liveUpdate(id) { it.copy(adjust = spec) }
+
+    // ----- Masks -----
+
+    var editingMask by mutableStateOf(false)
+
+    fun addMask() {
+        val l = activeLayer ?: return
+        if (l.mask != null) { editingMask = true; return }
+        val m = selectionMask?.copy(Bitmap.Config.ALPHA_8, true) ?: ImageOps.fullMask(width, height)
+        replaceLayer(l.id, "Add Layer Mask") { it.copy(mask = m, maskEnabled = true) }
+        editingMask = true
+        if (selectionMask != null) deselect()
+    }
+
+    fun deleteMask() {
+        val l = activeLayer ?: return
+        if (l.mask == null) return
+        replaceLayer(l.id, "Delete Layer Mask") { it.copy(mask = null) }
+        editingMask = false
+    }
+
+    fun applyMask() {
+        val l = activeLayer ?: return
+        val m = l.mask ?: return
+        if (l.adjust != null || l.isGroup) { deleteMask(); return }
+        replaceLayer(l.id, "Apply Layer Mask") { it.copy(bitmap = ImageOps.cutWithMask(l.bitmap, m), mask = null, text = null) }
+        editingMask = false
+    }
+
+    fun invertMask() {
+        val l = activeLayer ?: return
+        val m = l.mask ?: return
+        replaceLayer(l.id, "Invert Mask") { it.copy(mask = ImageOps.invertMask(m)) }
+    }
+
+    fun toggleMaskEnabled() {
+        val l = activeLayer ?: return
+        if (l.mask == null) return
+        replaceLayer(l.id, if (l.maskEnabled) "Disable Mask" else "Enable Mask") { it.copy(maskEnabled = !it.maskEnabled) }
+    }
+
+    // ----- Layer styles -----
+
+    fun setStyleLive(id: Long, style: LayerStyle) = liveUpdate(id) { it.copy(style = style) }
+
+    fun clearStyle(id: Long) = replaceLayer(id, "Clear Layer Style") { it.copy(style = null) }
 
     fun placeImage(img: Bitmap, name: String = "Photo") {
         val s = minOf(width * 0.7f / img.width, height * 0.7f / img.height, 1f)
@@ -408,15 +586,29 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
             return false
         }
         val layer = activeLayer ?: return false
-        if (!layer.visible || layer.locked) {
-            message = if (layer.locked) "This layer is locked" else "This layer is hidden"
+        val maskEdit = editingMask && layer.mask != null
+        if (maskEdit && t !in setOf(Tool.Brush, Tool.Pencil, Tool.Eraser)) {
+            message = "Use Brush or Eraser to edit the mask (black hides, white shows)"
             return false
         }
-        if (layer.text != null) rasterize(layer.id)
+        if (!layer.visible || (!maskEdit && !layer.canPaint) || (maskEdit && layer.locked)) {
+            message = when {
+                !layer.visible -> "This layer is hidden"
+                layer.adjust != null -> "Adjustment layers have no pixels. Pick a pixel layer."
+                layer.isGroup -> "Pick a layer inside the group to paint on"
+                else -> "This layer is locked"
+            }
+            return false
+        }
+        if (!maskEdit && t == Tool.Eraser && layer.lockTransparent) {
+            message = "Transparent pixels are locked on this layer"
+            return false
+        }
+        if (!maskEdit && layer.text != null) rasterize(layer.id)
         val base = activeLayer!!.bitmap
 
         strokeTool = t
-        strokeKind = when (t) {
+        strokeKind = if (maskEdit) StrokeKind.Mask else when (t) {
             Tool.Eraser -> StrokeKind.Erase
             Tool.Clone, Tool.Blur, Tool.Sharpen, Tool.Dodge, Tool.Burn, Tool.Sponge -> StrokeKind.Shader
             Tool.Heal -> StrokeKind.Heal
@@ -464,7 +656,8 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
             else -> null
         }
 
-        if (t == Tool.Clone || t == Tool.Heal) {
+        if (strokeKind == StrokeKind.Mask) effectSource = null
+        if (strokeKind != StrokeKind.Mask && (t == Tool.Clone || t == Tool.Heal)) {
             val src = cloneSource!!
             val off = if (cloneAligned && cloneOffset != null) cloneOffset!! else src - p
             cloneOffset = off
@@ -506,6 +699,17 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         val wandOnly = mask != null && selectionPath == null
         val label = strokeTool.label
 
+        if (kind == StrokeKind.Mask) {
+            val oldMask = layer.mask ?: run { poke(); return }
+            val newMask = oldMask.copy(Bitmap.Config.ALPHA_8, true)
+            val hide = strokeTool != Tool.Eraser && luminance(fgColor) < 0.5f
+            Canvas(newMask).drawBitmap(sb, 0f, 0f, Paint().apply {
+                alpha = (brushOpacity * 255).toInt().coerceIn(0, 255)
+                if (hide) xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+            })
+            commit(layers.map { if (it.id == layer.id) it.copy(mask = newMask) else it }, "Edit Mask")
+            return
+        }
         val out: Bitmap = when (kind) {
             StrokeKind.Replace -> {
                 strokeBitmap = null
@@ -552,6 +756,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         }
         alpha = (a * 255).toInt().coerceIn(0, 255)
         if (strokeKind == StrokeKind.Erase) xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+        else if (activeLayer?.lockTransparent == true) xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
     }
 
     private fun segment(a: Offset, b: Offset, pa: Float, pb: Float) {
@@ -574,7 +779,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         } else null
 
         when (strokeKind) {
-            StrokeKind.Erase, StrokeKind.Spot -> strokePaint.color = Color.BLACK
+            StrokeKind.Erase, StrokeKind.Spot, StrokeKind.Mask -> strokePaint.color = Color.BLACK
             StrokeKind.Paint -> strokePaint.color = fgColor or 0xFF000000.toInt()
             StrokeKind.Shader, StrokeKind.Heal -> {
                 val src = effectSource ?: return
@@ -667,7 +872,10 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
 
     fun beginMove(p: Offset, handleRadius: Float): Boolean {
         val l = activeLayer ?: return false
-        if (l.locked || !l.visible) return false
+        if (!l.canMove || !l.visible) {
+            if (l.adjust == null && !l.isGroup) message = "This layer's position is locked"
+            return false
+        }
         val b = activeBounds() ?: return false
         val corners = moveBoxCorners() ?: return false
         movePivot = pivotFor(l, b)
@@ -824,6 +1032,23 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
 
     fun endCrop() { cropHandle = null; cropStartRect = null }
 
+    /** Redraws a layer (pixels and mask) through [m] onto a new canvas size. */
+    private fun transformed(l: Layer, nw: Int, nh: Int, m: Matrix, keepText: Boolean, textRot: Float = 0f): Layer {
+        val newMask = l.mask?.let { old ->
+            Bitmap.createBitmap(nw, nh, Bitmap.Config.ALPHA_8).also { Canvas(it).drawBitmap(old, m, Paint(Paint.FILTER_BITMAP_FLAG)) }
+        }
+        if (l.adjust != null || l.isGroup) return l.copy(mask = newMask)
+        val spec = l.text
+        if (spec != null && keepText) {
+            val pts = floatArrayOf(spec.x, spec.y).also { m.mapPoints(it) }
+            val s2 = spec.copy(x = pts[0], y = pts[1], rotation = spec.rotation + textRot)
+            return l.copy(text = s2, bitmap = TextRenderer.render(s2, nw, nh), mask = newMask)
+        }
+        val b = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888)
+        Canvas(b).drawBitmap(l.bitmap, m, Paint(Paint.FILTER_BITMAP_FLAG))
+        return l.copy(bitmap = b, text = null, mask = newMask)
+    }
+
     fun applyCrop() {
         val r = cropRect ?: return
         val left = r.left.roundToInt().coerceIn(0, width - 1)
@@ -833,18 +1058,8 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         val nw = right - left
         val nh = bottom - top
         if (nw == width && nh == height) { message = "Drag the crop box edges first"; return }
-        val list = layers.map { l ->
-            val spec = l.text
-            if (spec != null) {
-                val s2 = spec.copy(x = spec.x - left, y = spec.y - top)
-                l.copy(text = s2, bitmap = TextRenderer.render(s2, nw, nh))
-            } else {
-                val b = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888)
-                Canvas(b).drawBitmap(l.bitmap, -left.toFloat(), -top.toFloat(), null)
-                l.copy(bitmap = b)
-            }
-        }
-        commitResize(list, nw, nh, "Crop")
+        val m = Matrix().apply { setTranslate(-left.toFloat(), -top.toFloat()) }
+        commitResize(layers.map { transformed(it, nw, nh, m, keepText = true) }, nw, nh, "Crop")
     }
 
     fun rotateCanvas(clockwise: Boolean) {
@@ -853,18 +1068,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
             if (clockwise) { postRotate(90f); postTranslate(oh.toFloat(), 0f) }
             else { postRotate(-90f); postTranslate(0f, ow.toFloat()) }
         }
-        val list = layers.map { l ->
-            val spec = l.text
-            if (spec != null) {
-                val pts = floatArrayOf(spec.x, spec.y).also { m.mapPoints(it) }
-                val s2 = spec.copy(x = pts[0], y = pts[1], rotation = spec.rotation + if (clockwise) 90f else -90f)
-                l.copy(text = s2, bitmap = TextRenderer.render(s2, oh, ow))
-            } else {
-                val b = Bitmap.createBitmap(oh, ow, Bitmap.Config.ARGB_8888)
-                Canvas(b).drawBitmap(l.bitmap, m, Paint(Paint.FILTER_BITMAP_FLAG))
-                l.copy(bitmap = b)
-            }
-        }
+        val list = layers.map { transformed(it, oh, ow, m, keepText = true, textRot = if (clockwise) 90f else -90f) }
         commitResize(list, oh, ow, if (clockwise) "Rotate 90° CW" else "Rotate 90° CCW")
     }
 
@@ -873,17 +1077,12 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
             if (horizontal) { postScale(-1f, 1f); postTranslate(width.toFloat(), 0f) }
             else { postScale(1f, -1f); postTranslate(0f, height.toFloat()) }
         }
-        val list = layers.map { l ->
-            val b = blankBitmap()
-            Canvas(b).drawBitmap(l.bitmap, m, null)
-            l.copy(bitmap = b, text = null)
-        }
-        commit(list, if (horizontal) "Flip Horizontal" else "Flip Vertical")
+        commit(layers.map { transformed(it, width, height, m, keepText = false) }, if (horizontal) "Flip Horizontal" else "Flip Vertical")
     }
 
     fun flipLayer(horizontal: Boolean) {
         val l = activeLayer ?: return
-        if (l.locked) return
+        if (!l.canPaint) return
         val b = activeBounds() ?: return
         val m = Matrix().apply {
             if (horizontal) setScale(-1f, 1f, b.centerX(), b.centerY()) else setScale(1f, -1f, b.centerX(), b.centerY())
@@ -970,13 +1169,13 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
     fun deleteInSelection() {
         val l = activeLayer ?: return
         val m = selectionMask ?: return
-        if (l.locked) return
+        if (!l.canPaint) return
         replaceLayer(l.id, "Delete Pixels") { it.copy(bitmap = ImageOps.clearWithMask(l.bitmap, m), text = null) }
     }
 
     fun fillSelection(color: Int = fgColor) {
         val l = activeLayer ?: return
-        if (l.locked) return
+        if (!l.canPaint) return
         val m = selectionMask ?: ImageOps.fullMask(width, height)
         val fill = blankBitmap()
         Canvas(fill).drawBitmap(m, 0f, 0f, Paint().apply { this.color = color })
@@ -993,7 +1192,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         val newLayer = Layer(nextId++, if (cut) "Cut" else "Copy", piece)
         val idx = layers.indexOfFirst { it.id == l.id }
         val list = layers.toMutableList()
-        if (cut && !l.locked) list[idx] = l.copy(bitmap = ImageOps.clearWithMask(l.bitmap, m), text = null)
+        if (cut && l.canPaint) list[idx] = l.copy(bitmap = ImageOps.clearWithMask(l.bitmap, m), text = null)
         list.add(idx + 1, newLayer)
         commit(list, if (cut) "Layer via Cut" else "Layer via Copy")
         activeLayerId = newLayer.id
@@ -1006,7 +1205,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
 
     fun bucket(p: Offset) {
         val l = activeLayer ?: return
-        if (l.locked || !l.visible) return
+        if (!l.canPaint || !l.visible) return
         val out = ImageOps.bucketFill(
             l.bitmap, p.x.toInt(), p.y.toInt(), fgColor or 0xFF000000.toInt(), bucketTolerance.toInt(), selectionMask,
         ) ?: return
@@ -1015,7 +1214,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
 
     fun magicErase(p: Offset) {
         val l = activeLayer ?: return
-        if (l.locked || !l.visible) return
+        if (!l.canPaint || !l.visible) return
         var region = ImageOps.floodMask(l.bitmap, p.x.toInt(), p.y.toInt(), bucketTolerance.toInt()) ?: return
         selectionMask?.let { region = ImageOps.cutMask(region, it) }
         replaceLayer(l.id, "Magic Eraser") { it.copy(bitmap = ImageOps.clearWithMask(l.bitmap, region), text = null) }
@@ -1029,7 +1228,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         val a = dragStart; val b = dragEnd
         dragStart = null; dragEnd = null
         val l = activeLayer
-        if (a == null || b == null || l == null || l.locked || (b - a).getDistance() < 3f) { poke(); return }
+        if (a == null || b == null || l == null || !l.canPaint || (b - a).getDistance() < 3f) { poke(); return }
         val c0 = fgColor or 0xFF000000.toInt()
         val c1 = if (gradientToTransparent) (fgColor and 0x00FFFFFF) else (bgColor or 0xFF000000.toInt())
         val out = ImageOps.drawGradient(l.bitmap, a.x, a.y, b.x, b.y, c0, c1, gradientType, selectionMask)
@@ -1058,7 +1257,7 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
     fun applyMatrix(m: ColorMatrix, label: String = "Adjustment") {
         previewMatrix = null
         val l = activeLayer ?: return
-        if (l.locked) return
+        if (!l.canPaint) { message = "Pick an unlocked pixel layer"; return }
         val adjusted = ImageOps.applyMatrix(l.bitmap, m)
         val mask = selectionMask
         val out = if (mask != null) ImageOps.blendThroughMask(l.bitmap, adjusted, mask).also { adjusted.recycle() } else adjusted
@@ -1071,6 +1270,208 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         else Bitmap.createScaledBitmap(bmp, width, height, true)
         replaceLayer(l.id, label) { it.copy(bitmap = fitted.copy(Bitmap.Config.ARGB_8888, true), text = null) }
     }
+
+    // ---------------------------------------------------------------
+    // Paths & Pen tool
+    // ---------------------------------------------------------------
+
+    data class SavedPath(val name: String, val path: Path?, val mask: Bitmap)
+
+    var savedPaths by mutableStateOf(listOf<SavedPath>())
+        private set
+    var penPoints by mutableStateOf(listOf<Offset>())
+        private set
+    var penClosed by mutableStateOf(false)
+        private set
+
+    /** Tap to add a corner; tap the first point again to close the shape. */
+    fun penTap(p: Offset, closeRadius: Float) {
+        if (penClosed) { penPoints = emptyList(); penClosed = false }
+        val pts = penPoints
+        if (pts.size >= 3 && (p - pts.first()).getDistance() < closeRadius) {
+            penClosed = true
+        } else {
+            penPoints = pts + p
+        }
+        poke()
+    }
+
+    fun penUndoPoint() {
+        if (penClosed) penClosed = false else penPoints = penPoints.dropLast(1)
+        poke()
+    }
+
+    fun penClear() { penPoints = emptyList(); penClosed = false; poke() }
+
+    fun penPath(): Path? {
+        val pts = penPoints
+        if (pts.size < 2) return null
+        return Path().apply {
+            moveTo(pts[0].x, pts[0].y)
+            pts.drop(1).forEach { lineTo(it.x, it.y) }
+            if (penClosed) close()
+        }
+    }
+
+    fun penToSelection() {
+        val path = penPath() ?: return
+        if (!penClosed) path.close()
+        selectionPath = path
+        selectionMask = ImageOps.maskFromPath(path, width, height)
+        poke()
+    }
+
+    fun penSave() {
+        val path = penPath() ?: return
+        val closed = Path(path).apply { close() }
+        savedPaths = savedPaths + SavedPath("Path ${savedPaths.size + 1}", path, ImageOps.maskFromPath(closed, width, height))
+        message = "Path saved (see the Paths tab in Layers)"
+    }
+
+    fun saveSelectionAsPath() {
+        val m = selectionMask ?: run { message = "Make a selection first"; return }
+        savedPaths = savedPaths + SavedPath("Path ${savedPaths.size + 1}", selectionPath?.let { Path(it) }, m.copy(Bitmap.Config.ALPHA_8, false))
+        message = "Selection saved as a path"
+    }
+
+    fun loadPath(i: Int) {
+        val sp = savedPaths.getOrNull(i) ?: return
+        selectionPath = sp.path?.let { Path(it).apply { close() } }
+        selectionMask = sp.mask
+        poke()
+    }
+
+    fun deletePath(i: Int) { savedPaths = savedPaths.filterIndexed { j, _ -> j != i } }
+
+    fun renamePath(i: Int, name: String) {
+        savedPaths = savedPaths.mapIndexed { j, p -> if (j == i) p.copy(name = name.ifBlank { p.name }) else p }
+    }
+
+    private fun drawOnActive(label: String, draw: (Canvas) -> Unit) {
+        val l = activeLayer ?: return
+        if (!l.canPaint) { message = "Pick an unlocked pixel layer"; return }
+        val out = l.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        draw(Canvas(out))
+        replaceLayer(l.id, label) { it.copy(bitmap = out, text = null) }
+    }
+
+    private fun strokePaintFor(): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = brushSize
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = fgColor or 0xFF000000.toInt()
+        alpha = (brushOpacity * 255).toInt().coerceIn(0, 255)
+    }
+
+    fun strokeWorkPath() { val p = penPath() ?: return; drawOnActive("Stroke Path") { it.drawPath(p, strokePaintFor()) } }
+
+    fun fillWorkPath() {
+        val p = penPath() ?: return
+        val closed = Path(p).apply { close() }
+        drawOnActive("Fill Path") { it.drawPath(closed, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fgColor or 0xFF000000.toInt() }) }
+    }
+
+    fun strokeSavedPath(i: Int) {
+        val sp = savedPaths.getOrNull(i) ?: return
+        val path = sp.path ?: run { message = "Only Pen, Marquee and Lasso paths can be stroked"; return }
+        drawOnActive("Stroke Path") { it.drawPath(path, strokePaintFor()) }
+    }
+
+    fun fillSavedPath(i: Int) {
+        val sp = savedPaths.getOrNull(i) ?: return
+        drawOnActive("Fill Path") { it.drawBitmap(sp.mask, 0f, 0f, Paint().apply { color = fgColor or 0xFF000000.toInt() }) }
+    }
+
+    // ---------------------------------------------------------------
+    // Channels
+    // ---------------------------------------------------------------
+
+    /** Selection from a channel's brightness (0 = RGB/luminosity, 1-3 = R/G/B). */
+    fun loadChannelSelection(ch: Int) {
+        val flat = flatten(Color.WHITE)
+        val w = flat.width; val h = flat.height
+        val px = IntArray(w * h)
+        flat.getPixels(px, 0, w, 0, 0, w, h)
+        flat.recycle()
+        for (i in px.indices) {
+            val c = px[i]
+            val v = when (ch) {
+                1 -> (c shr 16) and 0xFF
+                2 -> (c shr 8) and 0xFF
+                3 -> c and 0xFF
+                else -> (luminance(c) * 255).roundToInt()
+            }
+            px[i] = v shl 24
+        }
+        val argb = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        selectionMask = argb.extractAlpha()
+        argb.recycle()
+        selectionPath = null
+        poke()
+    }
+
+    // ---------------------------------------------------------------
+    // Filters
+    // ---------------------------------------------------------------
+
+    var filterPreview: Bitmap? by mutableStateOf(null)
+        private set
+
+    private fun filtered(kind: FilterKind, params: Map<String, Float>): Bitmap? {
+        val l = activeLayer ?: return null
+        if (!l.canPaint) return null
+        val f = Filters.apply(l.bitmap, kind, params)
+        val mask = selectionMask
+        return if (mask != null) ImageOps.blendThroughMask(l.bitmap, f, mask).also { f.recycle() } else f
+    }
+
+    fun previewFilter(kind: FilterKind, params: Map<String, Float>) {
+        val l = activeLayer
+        if (l == null || !l.canPaint) {
+            message = "Pick an unlocked pixel layer for filters"
+            return
+        }
+        filterPreview = filtered(kind, params)
+        poke()
+    }
+
+    fun applyFilter(kind: FilterKind, params: Map<String, Float>) {
+        val l = activeLayer ?: return
+        val out = filterPreview ?: filtered(kind, params) ?: return
+        filterPreview = null
+        replaceLayer(l.id, kind.label) { it.copy(bitmap = out, text = null) }
+    }
+
+    fun cancelFilter() { filterPreview = null; poke() }
+
+    // ---------------------------------------------------------------
+    // Library helpers
+    // ---------------------------------------------------------------
+
+    /** The active layer's visible pixels, cropped to their bounds (for saving to the Library). */
+    fun activeLayerGraphic(): Bitmap? {
+        val l = activeLayer ?: return null
+        if (l.adjust != null || l.isGroup) return null
+        val full = blankBitmap()
+        drawNode(Canvas(full), l.copy(opacity = 1f, blend = Blend.Normal, visible = true), false, true)
+        val b = ImageOps.contentBounds(full) ?: run { full.recycle(); return null }
+        val out = Bitmap.createBitmap(full, b.left.toInt(), b.top.toInt(), b.width().toInt().coerceAtLeast(1), b.height().toInt().coerceAtLeast(1))
+        return out
+    }
+
+    /** Applies a saved text style to the active text layer. Returns false if it isn't a text layer. */
+    fun applyTextStyle(style: TextSpec): Boolean {
+        val l = activeLayer ?: return false
+        val spec = l.text ?: return false
+        updateText(l.id, spec.copy(
+            font = style.font, size = style.size, color = style.color,
+            strokeWidth = style.strokeWidth, strokeColor = style.strokeColor, shadow = style.shadow, align = style.align,
+        ), "Apply Text Style")
+        return true
+    }
+
+    fun luminance(c: Int): Float = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
 
     // ---------------------------------------------------------------
     // Rendering
@@ -1086,46 +1487,154 @@ class EditorState(w: Int, h: Int, initial: List<Layer>, activeId: Long) {
         colorFilter = PorterDuffColorFilter(0x99FF3B6B.toInt(), PorterDuff.Mode.SRC_IN)
     }
 
+    // ---------------------------------------------------------------
+    // Compositing: groups, adjustment layers, masks, styles, fill
+    // ---------------------------------------------------------------
+
+    /** Screen-only view of one channel: 0 = RGB, 1 = red, 2 = green, 3 = blue. */
+    var channelView by mutableIntStateOf(0)
+
+    fun channelMatrix(): ColorMatrix? = when (channelView) {
+        1 -> ColorMatrix(floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+        2 -> ColorMatrix(floatArrayOf(0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+        3 -> ColorMatrix(floatArrayOf(0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+        else -> null
+    }
+
+    private val dstIn = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
+    private val styleCache = HashMap<Long, Pair<Triple<Bitmap, LayerStyle, Float>, Bitmap>>()
+    private val lutCache = HashMap<Long, Pair<String, Bitmap>>()
+
+    fun topLevel(): List<Layer> = layers.filter { it.parent == null }
+    fun childrenOf(groupId: Long): List<Layer> = layers.filter { it.parent == groupId }
+
     fun drawDocument(c: Canvas, live: Boolean, smooth: Boolean = true) {
-        val w = width.toFloat(); val h = height.toFloat()
-        c.saveLayer(0f, 0f, w, h, null)
-        for (l in layers) {
-            if (!l.visible) continue
-            val paint = layerPaint(l, smooth)
-            val isActive = live && l.id == activeLayerId
-            val pm = if (isActive) previewMatrix else null
-            if (pm != null) paint.colorFilter = ColorMatrixColorFilter(pm)
-            val mm = if (isActive) moveMatrix else null
-            val sb = strokeBitmap
-            when {
-                mm != null -> {
-                    c.saveLayer(0f, 0f, w, h, paint)
-                    c.drawBitmap(l.bitmap, mm, Paint(Paint.FILTER_BITMAP_FLAG))
-                    c.restore()
-                }
-                isActive && strokeActive && sb != null && strokeKind == StrokeKind.Replace -> {
-                    c.drawBitmap(sb, 0f, 0f, paint)
-                }
-                isActive && strokeActive && sb != null && strokeKind == StrokeKind.Spot -> {
-                    c.drawBitmap(l.bitmap, 0f, 0f, paint)
-                    c.drawBitmap(sb, 0f, 0f, spotPreviewPaint)
-                }
-                isActive && strokeActive && sb != null -> {
-                    c.saveLayer(0f, 0f, w, h, paint)
-                    c.drawBitmap(l.bitmap, 0f, 0f, null)
-                    c.saveLayer(0f, 0f, w, h, strokeCompositePaint())
-                    c.drawBitmap(sb, 0f, 0f, null)
-                    val mask = selectionMask
-                    if (mask != null && selectionPath == null) {
-                        c.drawBitmap(mask, 0f, 0f, Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) })
-                    }
-                    c.restore()
-                    c.restore()
-                }
-                else -> c.drawBitmap(l.bitmap, 0f, 0f, paint)
-            }
-        }
+        c.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+        drawNodes(c, topLevel(), live, smooth)
         c.restore()
+    }
+
+    private fun drawNodes(c: Canvas, nodes: List<Layer>, live: Boolean, smooth: Boolean) {
+        val k = nodes.indexOfLast { it.adjust != null && it.visible }
+        if (k < 0) {
+            nodes.forEach { drawNode(c, it, live, smooth) }
+            return
+        }
+        val below = nodes.subList(0, k)
+        val adj = nodes[k]
+        val spec = adj.adjust!!
+        val mask = adj.mask?.takeIf { adj.maskEnabled }
+        val exact = adj.opacity >= 0.999f && mask == null
+        val w = width.toFloat(); val h = height.toFloat()
+        if (!exact) drawNodes(c, below, live, smooth)
+        val wrap = Paint().apply {
+            alpha = (adj.opacity * 255).toInt().coerceIn(0, 255)
+            if (!exact) xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+        }
+        c.saveLayer(0f, 0f, w, h, wrap)
+        if (!spec.kind.lut) {
+            c.saveLayer(0f, 0f, w, h, Paint().apply { colorFilter = ColorMatrixColorFilter(spec.matrix()) })
+            drawNodes(c, below, live, smooth)
+            c.restore()
+        } else {
+            c.drawBitmap(adjustedBelow(adj, spec, below, live, smooth), 0f, 0f, null)
+        }
+        if (mask != null) c.drawBitmap(mask, 0f, 0f, dstIn)
+        c.restore()
+        nodes.subList(k + 1, nodes.size).forEach { drawNode(c, it, live, smooth) }
+    }
+
+    private fun signature(nodes: List<Layer>): String = buildString {
+        for (l in nodes) {
+            append(l.id).append(':').append(System.identityHashCode(l.bitmap)).append(l.visible).append(l.opacity)
+                .append(l.blend).append(l.fill).append(System.identityHashCode(l.mask)).append(l.maskEnabled)
+                .append(l.style.hashCode()).append(l.adjust.hashCode())
+            if (l.isGroup) append('[').append(signature(childrenOf(l.id))).append(']')
+            append(';')
+        }
+    }
+
+    private fun containsActive(nodes: List<Layer>): Boolean =
+        nodes.any { it.id == activeLayerId || (it.isGroup && containsActive(childrenOf(it.id))) }
+
+    private fun adjustedBelow(adj: Layer, spec: AdjSpec, below: List<Layer>, live: Boolean, smooth: Boolean): Bitmap {
+        val liveEdit = live && containsActive(below) &&
+            (strokeActive || moveMatrix != null || previewMatrix != null || filterPreview != null)
+        val key = signature(below) + "|" + spec.hashCode()
+        if (!liveEdit) lutCache[adj.id]?.let { (k, bmp) -> if (k == key) return bmp }
+        val base = blankBitmap()
+        drawNodes(Canvas(base), below, live, smooth)
+        val out = spec.apply(base)
+        base.recycle()
+        if (!liveEdit) lutCache[adj.id] = key to out
+        return out
+    }
+
+    private fun styled(l: Layer, style: LayerStyle): Bitmap {
+        val key = Triple(l.bitmap, style, l.fill)
+        styleCache[l.id]?.let { (k, bmp) -> if (k.first === key.first && k.second == style && k.third == l.fill) return bmp }
+        val out = StyleRenderer.render(l.bitmap, style, l.fill)
+        styleCache[l.id] = key to out
+        return out
+    }
+
+    private fun drawNode(c: Canvas, l: Layer, live: Boolean, smooth: Boolean) {
+        if (!l.visible || l.adjust != null) return
+        val w = width.toFloat(); val h = height.toFloat()
+        val mask = l.mask?.takeIf { l.maskEnabled }
+
+        if (l.isGroup) {
+            c.saveLayer(0f, 0f, w, h, layerPaint(l, smooth))
+            drawNodes(c, childrenOf(l.id), live, smooth)
+            if (mask != null) c.drawBitmap(mask, 0f, 0f, dstIn)
+            c.restore()
+            return
+        }
+
+        val isActive = live && l.id == activeLayerId
+        val sb = strokeBitmap
+        val stroking = isActive && strokeActive && sb != null
+        val mm = if (isActive) moveMatrix else null
+        val fp = if (isActive) filterPreview else null
+        val pm = if (isActive) previewMatrix else null
+        val style = l.style?.takeIf { it.any }
+        val simple = !stroking && mm == null && fp == null && pm == null && style == null && mask == null
+
+        if (simple) {
+            c.drawBitmap(l.bitmap, 0f, 0f, layerPaint(l, smooth).apply {
+                alpha = (l.opacity * l.fill * 255).toInt().coerceIn(0, 255)
+            })
+            return
+        }
+
+        val outer = layerPaint(l, smooth)
+        if (pm != null) outer.colorFilter = ColorMatrixColorFilter(pm)
+        c.saveLayer(0f, 0f, w, h, outer)
+        val fillPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = (l.fill * 255).toInt().coerceIn(0, 255) }
+        when {
+            mm != null -> c.drawBitmap(if (style != null) styled(l, style) else l.bitmap, mm, fillPaint)
+            stroking && strokeKind == StrokeKind.Replace -> c.drawBitmap(sb!!, 0f, 0f, fillPaint)
+            stroking && (strokeKind == StrokeKind.Spot || strokeKind == StrokeKind.Mask) ->
+                c.drawBitmap(if (style != null) styled(l, style) else l.bitmap, 0f, 0f, if (style != null) null else fillPaint)
+            stroking -> {
+                c.saveLayer(0f, 0f, w, h, fillPaint)
+                c.drawBitmap(l.bitmap, 0f, 0f, null)
+                c.saveLayer(0f, 0f, w, h, strokeCompositePaint())
+                c.drawBitmap(sb!!, 0f, 0f, null)
+                val sel = selectionMask
+                if (sel != null && selectionPath == null) c.drawBitmap(sel, 0f, 0f, dstIn)
+                c.restore()
+                c.restore()
+            }
+            fp != null -> c.drawBitmap(fp, 0f, 0f, fillPaint)
+            style != null -> c.drawBitmap(styled(l, style), 0f, 0f, null)
+            else -> c.drawBitmap(l.bitmap, 0f, 0f, fillPaint)
+        }
+        if (mask != null) c.drawBitmap(mask, 0f, 0f, dstIn)
+        c.restore()
+        if (stroking && (strokeKind == StrokeKind.Spot || strokeKind == StrokeKind.Mask)) {
+            c.drawBitmap(sb!!, 0f, 0f, spotPreviewPaint)
+        }
     }
 
     fun flatten(background: Int? = null): Bitmap {

@@ -82,6 +82,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
     val density = LocalDensity.current
 
     var sheet by remember { mutableStateOf(Sheet.None) }
+    var sheetTarget by remember { mutableStateOf(-1L) }
     var panel by remember { mutableStateOf(SidePanel.None) }
     var viewSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     var showExport by remember { mutableStateOf(false) }
@@ -118,8 +119,8 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
 
     val removeBackground: () -> Unit = {
         val layer = state.activeLayer
-        if (layer == null || layer.locked) {
-            toast("Pick an unlocked layer first")
+        if (layer == null || !layer.canPaint) {
+            toast("Pick an unlocked pixel layer first")
         } else {
             scope.launch {
                 busyCount++
@@ -150,7 +151,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
 
     BackHandler {
         when {
-            sheet != Sheet.None -> sheet = Sheet.None
+            sheet != Sheet.None -> { state.liveCommit("Edit"); state.cancelFilter(); sheet = Sheet.None }
             panel != SidePanel.None -> panel = SidePanel.None
             else -> showLeave = true
         }
@@ -164,6 +165,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
             Tool.Wand -> busy { state.magicWand(p) }
             Tool.Bucket -> busy { state.bucket(p) }
             Tool.MagicEraser -> busy { state.magicErase(p) }
+            Tool.Pen -> state.penTap(p, handlePx * 1.2f / state.scale)
             Tool.Eyedropper -> busy { state.pickColor(p) }
             Tool.Text -> {
                 val hit = state.layers.lastOrNull { l ->
@@ -203,7 +205,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
             panel = panel,
             onBack = { showLeave = true },
             onPlace = { placePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-            onSheet = { s -> sheet = if (sheet == s) Sheet.None else s },
+            onSheet = { s -> state.liveCommit("Edit"); sheet = if (sheet == s) Sheet.None else s },
             onPanel = { p -> panel = if (panel == p) SidePanel.None else p },
             onSave = { showExport = true },
         )
@@ -235,6 +237,15 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
                 if (panel == SidePanel.History) {
                     HistoryPanel(state, Modifier.align(Alignment.TopEnd)) { panel = SidePanel.None }
                 }
+                if (panel == SidePanel.Library) {
+                    LibraryPanel(
+                        state = state,
+                        modifier = Modifier.align(Alignment.TopEnd),
+                        busy = busy,
+                        onNewText = { spec -> textEdit = TextEdit(spec, null) },
+                        onClose = { panel = SidePanel.None },
+                    )
+                }
                 if (panel == SidePanel.Layers) {
                     LayersPanel(
                         state = state,
@@ -242,13 +253,22 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
                         busy = busy,
                         onRemoveBackground = removeBackground,
                         onEditText = { l -> l.text?.let { textEdit = TextEdit(it, l.id) } },
+                        onStyle = { id -> state.liveCommit("Edit"); sheetTarget = id; sheet = Sheet.Style },
+                        onAdjustProps = { id -> state.liveCommit("Edit"); sheetTarget = id; sheet = Sheet.AdjustProps },
+                        onAddAdjustment = { state.liveCommit("Edit"); sheet = Sheet.Adjust },
                         onClose = { panel = SidePanel.None },
                     )
                 }
 
                 Box(Modifier.align(Alignment.BottomCenter)) {
                     when (sheet) {
-                        Sheet.Adjust -> AdjustSheet(state, busy, removeBackground) { sheet = Sheet.None }
+                        Sheet.Adjust -> AdjustmentsSheet(
+                            state, removeBackground,
+                            onPicked = { id -> sheetTarget = id; sheet = Sheet.AdjustProps },
+                        ) { sheet = Sheet.None }
+                        Sheet.AdjustProps -> AdjustPropertiesSheet(state, sheetTarget) { sheet = Sheet.None }
+                        Sheet.Style -> StyleSheet(state, sheetTarget) { sheet = Sheet.None }
+                        Sheet.Filters -> FiltersSheet(state, busy) { sheet = Sheet.None }
                         Sheet.Looks -> LooksSheet(state, busy) { sheet = Sheet.None }
                         Sheet.Overlays -> OverlaysSheet(state, busy) { sheet = Sheet.None }
                         Sheet.ColorFg -> ColorSheet(state, foreground = true) { sheet = Sheet.None }
@@ -325,6 +345,8 @@ private fun DrawScope.drawWorkspace(state: EditorState, checker: ShaderBrush) {
     state.tick
     state.layers
     state.previewMatrix
+    state.filterPreview
+    state.channelView
     val selMask = state.selectionMask
     val selPath = state.selectionPath
     val tool = state.tool
@@ -338,7 +360,17 @@ private fun DrawScope.drawWorkspace(state: EditorState, checker: ShaderBrush) {
         scale(s, s, pivot = Offset.Zero)
     }) {
         drawRect(checker, size = docSize)
-        drawIntoCanvas { state.drawDocument(it.nativeCanvas, live = true, smooth = s < 2.5f) }
+        drawIntoCanvas {
+            val nc = it.nativeCanvas
+            val cm = state.channelMatrix()
+            if (cm != null) {
+                nc.saveLayer(0f, 0f, docSize.width, docSize.height, android.graphics.Paint().apply {
+                    colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+                })
+            }
+            state.drawDocument(nc, live = true, smooth = s < 2.5f)
+            if (cm != null) nc.restore()
+        }
         drawRect(Color(0x40FFFFFF), size = docSize, style = Stroke(width = hair))
 
         // Selection
@@ -369,6 +401,26 @@ private fun DrawScope.drawWorkspace(state: EditorState, checker: ShaderBrush) {
                     )
                 }
                 else -> Unit
+            }
+        }
+
+        // Pen work path
+        val pen = state.penPoints
+        if (pen.isNotEmpty()) {
+            val path = Path().apply {
+                moveTo(pen[0].x, pen[0].y)
+                pen.drop(1).forEach { lineTo(it.x, it.y) }
+                if (state.penClosed) close()
+            }
+            drawPath(path, Color.Black, style = Stroke(width = 3f / s))
+            drawPath(path, SkyColors.Accent, style = Stroke(width = 1.5f / s))
+            pen.forEachIndexed { i, p ->
+                drawRect(
+                    if (i == 0) SkyColors.Accent else Color.White,
+                    topLeft = p - Offset(5f / s, 5f / s),
+                    size = Size(10f / s, 10f / s),
+                )
+                drawRect(Color.Black, topLeft = p - Offset(5f / s, 5f / s), size = Size(10f / s, 10f / s), style = Stroke(1f / s))
             }
         }
 

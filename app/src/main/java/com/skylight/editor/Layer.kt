@@ -66,5 +66,32 @@ data class Layer(
     val opacity: Float = 1f,
     val blend: Blend = Blend.Normal,
     val text: TextSpec? = null,
+    /** Lock all: no painting, moving or adjusting. */
     val locked: Boolean = false,
-)
+    val lockPixels: Boolean = false,
+    val lockPosition: Boolean = false,
+    val lockTransparent: Boolean = false,
+    /** Fill opacity: fades the pixels but not the layer styles. */
+    val fill: Float = 1f,
+    /** Adjustment layer: no pixels of its own, changes everything below it. */
+    val adjust: AdjSpec? = null,
+    /** Group (folder). Its children have parent = this id and sit right below it. */
+    val isGroup: Boolean = false,
+    val collapsed: Boolean = false,
+    val parent: Long? = null,
+    /** Layer mask (ALPHA_8): opaque = visible, clear = hidden. */
+    val mask: Bitmap? = null,
+    val maskEnabled: Boolean = true,
+    /** Layer styles (fx). */
+    val style: LayerStyle? = null,
+) {
+    val canPaint: Boolean get() = !locked && !lockPixels && adjust == null && !isGroup
+    val canMove: Boolean get() = !locked && !lockPosition && adjust == null && !isGroup
+    val kind: String
+        get() = when {
+            isGroup -> "Group"
+            adjust != null -> "Adjustment"
+            text != null -> "Text"
+            else -> "Pixel"
+        }
+}

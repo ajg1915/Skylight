@@ -58,3 +58,12 @@ uses a temporary key and you have to uninstall before installing a new one.
 Kotlin + Jetpack Compose (Material 3). Each layer is a canvas-size bitmap;
 undo keeps whole-layer snapshots (last 20 steps), so images are capped at
 2048 px on the long side.
+
+## Round 2 additions
+
+- **Adjustment layers** (Adjustments grid): Brightness/Contrast, Levels, Curves, Exposure, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Invert, Posterize, Threshold, Gradient Map, Selective Color — editable any time.
+- **Layer masks** (paint black to hide, white to show), **layer styles (fx)**: drop shadow, stroke, outer glow, inner shadow, bevel, color overlay; **Fill** vs Opacity.
+- **Groups**, **lock types** (transparent pixels, image pixels, position, all), **kind filter**.
+- **Channels** (view R/G/B, load as selection) and **Paths** (save selections, stroke/fill), plus the **Pen tool**.
+- **Filters menu**: Gaussian/Motion/Zoom Blur, Unsharp Mask, Add/Reduce Noise, Mosaic, Emboss, Find Edges, Diffuse Glow, Oil Paint, Lens Vignette.
+- **Library**: graphics, text styles and colors saved on the phone for reuse.

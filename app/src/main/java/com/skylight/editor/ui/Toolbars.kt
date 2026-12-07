@@ -35,7 +35,10 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Colorize
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Crop
+import androidx.compose.material.icons.outlined.Draw
+import androidx.compose.material.icons.outlined.PhotoFilter
 import androidx.compose.material.icons.outlined.CropFree
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -101,6 +104,7 @@ fun toolIcon(t: Tool): ImageVector = when (t) {
     Tool.Dodge -> Icons.Outlined.WbSunny
     Tool.Burn -> Icons.Outlined.PanTool
     Tool.Sponge -> Icons.Outlined.Opacity
+    Tool.Pen -> Icons.Outlined.Draw
     Tool.Text -> Icons.Outlined.TextFields
     Tool.Shape -> Icons.Outlined.Category
 }
@@ -132,9 +136,11 @@ fun TopBar(
         Spacer(Modifier.width(12.dp))
         BarIcon(Icons.Outlined.AddPhotoAlternate, "Place image", onClick = onPlace)
         BarIcon(Icons.Outlined.Tune, "Adjustments", selected = sheet == Sheet.Adjust) { onSheet(Sheet.Adjust) }
-        BarIcon(Icons.Outlined.Filter, "Color looks", selected = sheet == Sheet.Looks) { onSheet(Sheet.Looks) }
+        BarIcon(Icons.Outlined.Filter, "Filters", selected = sheet == Sheet.Filters) { onSheet(Sheet.Filters) }
+        BarIcon(Icons.Outlined.PhotoFilter, "Color looks", selected = sheet == Sheet.Looks) { onSheet(Sheet.Looks) }
         BarIcon(Icons.Outlined.Texture, "Overlays", selected = sheet == Sheet.Overlays) { onSheet(Sheet.Overlays) }
         BarIcon(Icons.Outlined.History, "History", selected = panel == SidePanel.History) { onPanel(SidePanel.History) }
+        BarIcon(Icons.Outlined.CollectionsBookmark, "Library", selected = panel == SidePanel.Library) { onPanel(SidePanel.Library) }
         BarIcon(Icons.Outlined.Layers, "Layers", selected = panel == SidePanel.Layers) { onPanel(SidePanel.Layers) }
         BarIcon(Icons.Outlined.SaveAlt, "Save", tint = SkyColors.Accent, onClick = onSave)
     }
@@ -243,6 +249,11 @@ fun OptionsBar(state: EditorState, busy: (suspend () -> Unit) -> Unit) {
 
             when (t) {
                 Tool.Brush, Tool.Pencil, Tool.Eraser -> {
+                    if (state.editingMask && state.activeLayer?.mask != null) {
+                        Chip("Editing mask", selected = true) { state.editingMask = false }
+                        Chip("Black (hide)") { state.fgColor = android.graphics.Color.BLACK }
+                        Chip("White (show)") { state.fgColor = android.graphics.Color.WHITE }
+                    }
                     SizeSlider(state)
                     if (t != Tool.Pencil) HardnessSlider(state)
                     MiniSlider("Opacity", "${(state.brushOpacity * 100).toInt()}%", state.brushOpacity, 0.02f..1f) { state.brushOpacity = it }
@@ -324,6 +335,15 @@ fun OptionsBar(state: EditorState, busy: (suspend () -> Unit) -> Unit) {
                     Chip("Flip V", icon = Icons.Outlined.Flip) { busy { state.flipLayer(horizontal = false) } }
                     Hint("Drag to move  •  corner dot resizes  •  top dot rotates")
                     if (state.hasSelection) SelectionChips(state, busy)
+                }
+                Tool.Pen -> {
+                    Chip("Make selection", enabled = state.penPoints.size >= 3) { busy { state.penToSelection() } }
+                    Chip("Save path", enabled = state.penPoints.size >= 2) { busy { state.penSave() } }
+                    Chip("Stroke", enabled = state.penPoints.size >= 2) { busy { state.strokeWorkPath() } }
+                    Chip("Fill", enabled = state.penPoints.size >= 3) { busy { state.fillWorkPath() } }
+                    Chip("Undo point", enabled = state.penPoints.isNotEmpty()) { state.penUndoPoint() }
+                    Chip("Clear", enabled = state.penPoints.isNotEmpty(), danger = true) { state.penClear() }
+                    Hint(if (state.penClosed) "Shape closed." else "Tap to add points. Tap the first point to close.")
                 }
                 Tool.Text -> Hint("Tap the canvas to add text. Tap existing text to edit it.")
                 Tool.Eyedropper -> Hint("Tap anywhere to pick the foreground color.")

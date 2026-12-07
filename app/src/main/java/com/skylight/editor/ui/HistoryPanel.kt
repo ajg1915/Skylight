@@ -30,7 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.skylight.editor.EditorState
 
-enum class SidePanel { None, Layers, History }
+enum class SidePanel { None, Layers, History, Library }
 
 /** Photoshop's History panel: tap any step to jump back (or forward) to it. */
 @Composable
