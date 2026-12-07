@@ -70,6 +70,10 @@ object ImageIO {
     /** Saves to Pictures/Skylight. Returns true on success. */
     fun export(context: Context, state: EditorState, format: Format): Boolean {
         val bmp = state.flatten(if (format == Format.JPG) Color.WHITE else null)
+        return saveBitmap(context, bmp, format).also { bmp.recycle() }
+    }
+
+    fun saveBitmap(context: Context, bmp: Bitmap, format: Format): Boolean {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "Skylight_$stamp.${format.ext}")
@@ -91,8 +95,6 @@ object ImageIO {
         } catch (e: Exception) {
             resolver.delete(uri, null, null)
             false
-        } finally {
-            bmp.recycle()
         }
     }
 }

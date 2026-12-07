@@ -6,6 +6,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -45,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.skylight.editor.EditorState
 import com.skylight.editor.ImageIO
+import com.skylight.editor.Template
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,7 +88,7 @@ fun HomeScreen(onOpen: (EditorState) -> Unit) {
             .background(SkyColors.Bg)
             .safeDrawingPadding()
     ) {
-        Column(Modifier.fillMaxSize().padding(20.dp)) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
             Spacer(Modifier.height(24.dp))
             Text("Skylight", fontSize = 36.sp, fontWeight = FontWeight.Bold, color = SkyColors.Text)
             Text("Create with your fingers.", fontSize = 15.sp, color = SkyColors.Muted)
@@ -121,6 +125,32 @@ fun HomeScreen(onOpen: (EditorState) -> Unit) {
                     PresetTile(p, Modifier.weight(1f)) { onOpen(EditorState.blank(p.w, p.h)) }
                 }
             }
+
+            Spacer(Modifier.height(28.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.Dashboard, null, tint = SkyColors.Accent, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Templates", color = SkyColors.Text, fontWeight = FontWeight.SemiBold)
+            }
+            Text("Every piece is its own layer. Tap text with the Type tool to change it.", color = SkyColors.Muted, fontSize = 12.sp)
+            Spacer(Modifier.height(12.dp))
+            Template.entries.chunked(2).forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    pair.forEach { t ->
+                        TemplateTile(t, Modifier.weight(1f)) {
+                            loading = true
+                            scope.launch {
+                                val st = withContext(Dispatchers.Default) { t.build() }
+                                loading = false
+                                onOpen(st)
+                            }
+                        }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+            Spacer(Modifier.height(24.dp))
         }
 
         if (loading) {
@@ -186,5 +216,37 @@ private fun PresetTile(p: CanvasPreset, modifier: Modifier, onClick: () -> Unit)
         }
         Spacer(Modifier.height(8.dp))
         Text(p.label, color = SkyColors.Text, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun TemplateTile(t: Template, modifier: Modifier, onClick: () -> Unit) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(SkyColors.Panel)
+            .clickable(onClick = onClick)
+            .padding(10.dp),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(86.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .height(if (t.h >= t.w) 86.dp else (86f * t.h / t.w).coerceAtLeast(40f).dp)
+                    .aspectRatio(t.w.toFloat() / t.h)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(GBrush.linearGradient(listOf(Color(t.c1), Color(t.c2)))),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("Aa", color = Color.White, fontWeight = FontWeight.Black, fontSize = 18.sp)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(t.label, color = SkyColors.Text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text("${t.w} × ${t.h}", color = SkyColors.Muted, fontSize = 11.sp)
     }
 }
