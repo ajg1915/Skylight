@@ -6,8 +6,12 @@ A touch-first, Photoshop-style photo editor for Android phones (video coming nex
 
 **Photoshop layout:** tool rail on the left, tool options bar along the top, docked Layers panel, foreground/background color chips.
 
-**Tools**
-- Move with free transform (drag, corner handle to resize, top handle to rotate)
+**Tools** (grouped like Photoshop; tap the group again in the options bar to switch)
+- Crop with aspect ratios, rotate 90°, flip horizontal/vertical
+- Spot Healing Brush, Healing Brush, Clone Stamp (set source, aligned)
+- Dodge, Burn, Sponge (saturate/desaturate); Blur, Sharpen, Smudge
+- Pencil and Magic Eraser
+- Move with free transform (drag, corner handle to resize, top handle to rotate), flip layer
 - Rectangular Marquee, Lasso, Magic Wand (with tolerance)
 - Brush and Eraser (size, hardness, opacity, stylus pressure)
 - Paint Bucket (tolerance), Gradient (linear/radial, FG→BG or FG→clear)
@@ -28,6 +32,10 @@ A touch-first, Photoshop-style photo editor for Android phones (video coming nex
 **Background removal:** on-device cutout (Google ML Kit subject segmentation).
 
 **Templates:** YouTube thumbnail, Game Day post, Instagram story, quote post, event flyer, sale post.
+
+**History panel:** tap any step to jump back or forward.
+
+**Color panel:** big saturation/brightness square with hue strip, hex input, and saved swatches.
 
 **Gestures:** one finger uses the tool; two fingers zoom, pan and rotate the view.
 

@@ -116,7 +116,7 @@ fun AdjustSheet(
             onCancel = onClose,
             onApply = {
                 val m = a.matrix()
-                busy { state.applyMatrix(m) }
+                busy { state.applyMatrix(m, "Adjustments") }
                 onClose()
             },
         )
@@ -188,7 +188,8 @@ fun LooksSheet(state: EditorState, busy: (suspend () -> Unit) -> Unit, onClose: 
             onCancel = onClose,
             onApply = {
                 val m = chosen.matrix()
-                busy { state.applyMatrix(m) }
+                val label = "Look: ${chosen.label}"
+                busy { state.applyMatrix(m, label) }
                 onClose()
             },
         )
@@ -249,7 +250,7 @@ fun OverlaysSheet(state: EditorState, busy: (suspend () -> Unit) -> Unit, onClos
 fun ColorSheet(state: EditorState, foreground: Boolean, onClose: () -> Unit) {
     SheetContainer {
         SheetTitle(if (foreground) "Foreground color" else "Background color") { CloseX(onClose) }
-        ColorPicker(if (foreground) state.fgColor else state.bgColor) {
+        ColorPanel(if (foreground) state.fgColor else state.bgColor) {
             if (foreground) state.fgColor = it else state.bgColor = it
         }
         Spacer(Modifier.width(1.dp))

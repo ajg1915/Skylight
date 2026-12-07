@@ -22,6 +22,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -81,7 +82,8 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
     val density = LocalDensity.current
 
     var sheet by remember { mutableStateOf(Sheet.None) }
-    var layersOpen by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf(SidePanel.None) }
+    var viewSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     var showExport by remember { mutableStateOf(false) }
     var showLeave by remember { mutableStateOf(false) }
     var busyCount by remember { mutableIntStateOf(0) }
@@ -89,6 +91,14 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
     var fitted by remember { mutableStateOf(false) }
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+
+    val pending = state.message
+    LaunchedEffect(pending) {
+        if (pending != null) { toast(pending); state.message = null }
+    }
+    LaunchedEffect(state.refitRequest) {
+        if (viewSize.width > 0) state.fitToScreen(viewSize.width.toFloat(), viewSize.height.toFloat())
+    }
 
     /** Runs heavier work off the main thread with a spinner. */
     val busy: (suspend () -> Unit) -> Unit = { block ->
@@ -141,7 +151,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
     BackHandler {
         when {
             sheet != Sheet.None -> sheet = Sheet.None
-            layersOpen -> layersOpen = false
+            panel != SidePanel.None -> panel = SidePanel.None
             else -> showLeave = true
         }
     }
@@ -153,6 +163,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
         when (state.tool) {
             Tool.Wand -> busy { state.magicWand(p) }
             Tool.Bucket -> busy { state.bucket(p) }
+            Tool.MagicEraser -> busy { state.magicErase(p) }
             Tool.Eyedropper -> busy { state.pickColor(p) }
             Tool.Text -> {
                 val hit = state.layers.lastOrNull { l ->
@@ -189,11 +200,11 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
         TopBar(
             state = state,
             sheet = sheet,
-            layersOpen = layersOpen,
+            panel = panel,
             onBack = { showLeave = true },
             onPlace = { placePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             onSheet = { s -> sheet = if (sheet == s) Sheet.None else s },
-            onLayers = { layersOpen = !layersOpen },
+            onPanel = { p -> panel = if (panel == p) SidePanel.None else p },
             onSave = { showExport = true },
         )
         OptionsBar(state, busy)
@@ -210,6 +221,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
                     Modifier
                         .fillMaxSize()
                         .onSizeChanged {
+                            viewSize = it
                             if (!fitted && it.width > 0 && it.height > 0) {
                                 state.fitToScreen(it.width.toFloat(), it.height.toFloat())
                                 fitted = true
@@ -220,14 +232,17 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
                     drawWorkspace(state, checker)
                 }
 
-                if (layersOpen) {
+                if (panel == SidePanel.History) {
+                    HistoryPanel(state, Modifier.align(Alignment.TopEnd)) { panel = SidePanel.None }
+                }
+                if (panel == SidePanel.Layers) {
                     LayersPanel(
                         state = state,
                         modifier = Modifier.align(Alignment.TopEnd),
                         busy = busy,
                         onRemoveBackground = removeBackground,
                         onEditText = { l -> l.text?.let { textEdit = TextEdit(it, l.id) } },
-                        onClose = { layersOpen = false },
+                        onClose = { panel = SidePanel.None },
                     )
                 }
 
@@ -357,6 +372,22 @@ private fun DrawScope.drawWorkspace(state: EditorState, checker: ShaderBrush) {
             }
         }
 
+        // Crop box
+        if (tool == Tool.Crop) {
+            state.cropRect?.let { r -> drawCropOverlay(r, docSize, s) }
+        }
+
+        // Clone / heal source crosshair
+        if (tool == Tool.Clone || tool == Tool.Heal) {
+            (state.liveSource ?: state.cloneSource)?.let { c ->
+                val arm = 14f / s
+                drawCircle(Color.Black, state.brushSize / 2f, c, style = Stroke(3f / s))
+                drawCircle(Color.White, state.brushSize / 2f, c, style = Stroke(1.5f / s))
+                drawLine(Color.White, c - Offset(arm, 0f), c + Offset(arm, 0f), strokeWidth = 2f / s)
+                drawLine(Color.White, c - Offset(0f, arm), c + Offset(0f, arm), strokeWidth = 2f / s)
+            }
+        }
+
         // Free-transform box for the Move tool
         if (tool == Tool.Move) {
             state.moveBoxCorners()?.let { c ->
@@ -379,6 +410,31 @@ private fun DrawScope.drawWorkspace(state: EditorState, checker: ShaderBrush) {
                 drawCircle(SkyColors.Accent, 11f / s, rot, style = Stroke(2f / s))
             }
         }
+    }
+}
+
+private fun DrawScope.drawCropOverlay(r: Rect, doc: Size, s: Float) {
+    val shade = Color(0x99000000)
+    drawRect(shade, Offset.Zero, Size(doc.width, r.top))
+    drawRect(shade, Offset(0f, r.bottom), Size(doc.width, doc.height - r.bottom))
+    drawRect(shade, Offset(0f, r.top), Size(r.left, r.height))
+    drawRect(shade, Offset(r.right, r.top), Size(doc.width - r.right, r.height))
+    // rule of thirds
+    for (i in 1..2) {
+        val x = r.left + r.width * i / 3f
+        val y = r.top + r.height * i / 3f
+        drawLine(Color(0x88FFFFFF), Offset(x, r.top), Offset(x, r.bottom), strokeWidth = 1f / s)
+        drawLine(Color(0x88FFFFFF), Offset(r.left, y), Offset(r.right, y), strokeWidth = 1f / s)
+    }
+    drawRect(Color.White, r.topLeft, r.size, style = Stroke(2f / s))
+    val len = 22f / s
+    val th = 5f / s
+    listOf(
+        r.topLeft to Offset(1f, 1f), r.topRight to Offset(-1f, 1f),
+        r.bottomRight to Offset(-1f, -1f), r.bottomLeft to Offset(1f, -1f),
+    ).forEach { (c, d) ->
+        drawLine(Color.White, c, c + Offset(d.x * len, 0f), strokeWidth = th)
+        drawLine(Color.White, c, c + Offset(0f, d.y * len), strokeWidth = th)
     }
 }
 
@@ -421,19 +477,22 @@ private suspend fun PointerInputScope.handleGestures(
         val down = awaitFirstDown(requireUnconsumed = false)
         val tool = state.tool
         val start = state.toCanvas(down.position)
-        val started = when (tool) {
-            Tool.Brush -> state.beginStroke(start, pressureOf(down), eraser = false)
-            Tool.Eraser -> state.beginStroke(start, pressureOf(down), eraser = true)
+        val started = when {
+            tool.isBrushLike -> state.beginStroke(start, pressureOf(down))
+            tool == Tool.Crop -> state.beginCrop(start, handlePx * 1.4f / state.scale)
+            else -> when (tool) {
             Tool.Move -> state.beginMove(start, handlePx / state.scale)
             Tool.Marquee, Tool.Lasso -> { state.beginSelectDrag(start); true }
             Tool.Gradient, Tool.Shape -> { state.beginDrag(start); true }
             else -> false
+            }
         }
 
         fun cancel() {
             if (!started) return
+            if (tool.isBrushLike) { state.cancelStroke(); return }
             when (tool) {
-                Tool.Brush, Tool.Eraser -> state.cancelStroke()
+                Tool.Crop -> state.endCrop()
                 Tool.Move -> state.cancelMove()
                 Tool.Marquee, Tool.Lasso -> state.cancelSelectDrag()
                 Tool.Gradient, Tool.Shape -> state.cancelDrag()
@@ -443,8 +502,9 @@ private suspend fun PointerInputScope.handleGestures(
 
         fun finish() {
             if (!started) return
+            if (tool.isBrushLike) { state.endStroke(); return }
             when (tool) {
-                Tool.Brush, Tool.Eraser -> state.endStroke()
+                Tool.Crop -> state.endCrop()
                 Tool.Move -> state.endMove()
                 Tool.Marquee, Tool.Lasso -> state.endSelectDrag()
                 Tool.Gradient -> state.endGradient()
@@ -499,12 +559,12 @@ private suspend fun PointerInputScope.handleGestures(
                 val ch = pressed[0]
                 maxTravel = max(maxTravel, (ch.position - down.position).getDistance())
                 if (started) {
-                    when (tool) {
-                        Tool.Brush, Tool.Eraser -> {
-                            val pr = pressureOf(ch)
-                            ch.historical.forEach { h -> state.continueStroke(state.toCanvas(h.position), pr) }
-                            state.continueStroke(state.toCanvas(ch.position), pr)
-                        }
+                    if (tool.isBrushLike) {
+                        val pr = pressureOf(ch)
+                        ch.historical.forEach { h -> state.continueStroke(state.toCanvas(h.position), pr) }
+                        state.continueStroke(state.toCanvas(ch.position), pr)
+                    } else when (tool) {
+                        Tool.Crop -> state.continueCrop(state.toCanvas(ch.position))
                         Tool.Move -> state.continueMove(state.toCanvas(ch.position))
                         Tool.Lasso -> {
                             ch.historical.forEach { h -> state.continueSelectDrag(state.toCanvas(h.position)) }
