@@ -25,7 +25,6 @@ import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoFixHigh
-import androidx.compose.material.icons.outlined.AutoFixNormal
 import androidx.compose.material.icons.outlined.Brush
 import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.Colorize
@@ -66,7 +65,7 @@ fun toolIcon(t: Tool): ImageVector = when (t) {
     Tool.Lasso -> Icons.Outlined.Gesture
     Tool.Wand -> Icons.Outlined.AutoFixHigh
     Tool.Brush -> Icons.Outlined.Brush
-    Tool.Eraser -> Icons.Outlined.AutoFixNormal
+    Tool.Eraser -> EraserIcon
     Tool.Bucket -> Icons.Outlined.FormatColorFill
     Tool.Gradient -> Icons.Outlined.Gradient
     Tool.Text -> Icons.Outlined.TextFields
@@ -114,7 +113,7 @@ fun TopBar(
 fun ToolRail(state: EditorState, onPickColor: (fg: Boolean) -> Unit) {
     Column(
         Modifier
-            .width(50.dp)
+            .width(58.dp)
             .fillMaxHeight()
             .background(SkyColors.Panel)
             .verticalScroll(rememberScrollState())
@@ -122,12 +121,7 @@ fun ToolRail(state: EditorState, onPickColor: (fg: Boolean) -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Tool.entries.forEach { t ->
-            BarIcon(toolIcon(t), t.label, selected = state.tool == t, size = 42.dp) {
-                if (state.tool != t) {
-                    state.cancelStroke(); state.cancelMove(); state.cancelDrag(); state.cancelSelectDrag()
-                }
-                state.tool = t
-            }
+            RailItem(t, selected = state.tool == t) { selectTool(state, t) }
             if (t == Tool.Wand || t == Tool.Gradient) {
                 HorizontalDivider(Modifier.width(28.dp).padding(vertical = 3.dp), color = SkyColors.Divider, thickness = 0.5.dp)
             }
@@ -174,6 +168,8 @@ fun OptionsBar(state: EditorState, busy: (suspend () -> Unit) -> Unit) {
             Text(state.tool.label, color = SkyColors.Text, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp, end = 8.dp))
             when (state.tool) {
                 Tool.Brush, Tool.Eraser -> {
+                    Chip("Brush", icon = Icons.Outlined.Brush, selected = state.tool == Tool.Brush) { selectTool(state, Tool.Brush) }
+                    Chip("Eraser", icon = EraserIcon, selected = state.tool == Tool.Eraser) { selectTool(state, Tool.Eraser) }
                     MiniSlider("Size", "${state.brushSize.toInt()}px", state.brushSize, 1f..400f) { state.brushSize = it }
                     MiniSlider("Hardness", "${((1 - state.brushSoftness) * 100).toInt()}%", 1f - state.brushSoftness, 0f..1f) { state.brushSoftness = 1f - it }
                     MiniSlider("Opacity", "${(state.brushOpacity * 100).toInt()}%", state.brushOpacity, 0.02f..1f) { state.brushOpacity = it }
@@ -228,4 +224,38 @@ private fun SelectionChips(state: EditorState, busy: (suspend () -> Unit) -> Uni
 @Composable
 private fun Hint(text: String) {
     Text(text, color = SkyColors.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp))
+}
+
+fun selectTool(state: EditorState, t: Tool) {
+    if (state.tool != t) {
+        state.cancelStroke(); state.cancelMove(); state.cancelDrag(); state.cancelSelectDrag()
+    }
+    state.tool = t
+}
+
+/** Rail button: icon with its name underneath, Photoshop-style highlight when active. */
+@Composable
+private fun RailItem(t: Tool, selected: Boolean, onClick: () -> Unit) {
+    Column(
+        Modifier
+            .padding(horizontal = 3.dp, vertical = 1.dp)
+            .width(52.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) SkyColors.Accent.copy(alpha = 0.22f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            toolIcon(t), t.label,
+            tint = if (selected) SkyColors.Accent else SkyColors.Text,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            t.short,
+            color = if (selected) SkyColors.Accent else SkyColors.Muted,
+            fontSize = 9.sp,
+            maxLines = 1,
+        )
+    }
 }

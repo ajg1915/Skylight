@@ -21,18 +21,18 @@ import androidx.compose.ui.geometry.Offset
 import kotlin.math.atan2
 import kotlin.math.hypot
 
-enum class Tool(val label: String) {
-    Move("Move"),
-    Marquee("Marquee"),
-    Lasso("Lasso"),
-    Wand("Magic Wand"),
-    Brush("Brush"),
-    Eraser("Eraser"),
-    Bucket("Paint Bucket"),
-    Gradient("Gradient"),
-    Text("Type"),
-    Shape("Shape"),
-    Eyedropper("Eyedropper"),
+enum class Tool(val label: String, val short: String) {
+    Move("Move", "Move"),
+    Marquee("Marquee", "Select"),
+    Lasso("Lasso", "Lasso"),
+    Wand("Magic Wand", "Wand"),
+    Brush("Brush", "Brush"),
+    Eraser("Eraser", "Eraser"),
+    Bucket("Paint Bucket", "Fill"),
+    Gradient("Gradient", "Gradient"),
+    Text("Type", "Text"),
+    Shape("Shape", "Shape"),
+    Eyedropper("Eyedropper", "Picker"),
 }
 
 class EditorState(val width: Int, val height: Int, initial: List<Layer>, activeId: Long) {
