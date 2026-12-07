@@ -22,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -207,6 +208,7 @@ fun EditorScreen(state: EditorState, onClose: () -> Unit) {
  * One finger draws. Two fingers pinch-zoom, pan and rotate.
  * If a second finger lands mid-stroke, the stroke is thrown away.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 private suspend fun PointerInputScope.handleGestures(state: EditorState) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
